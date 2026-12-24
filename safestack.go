@@ -5,162 +5,210 @@ import (
 	"sync"
 )
 
+// SafeStack is a thread-safe, optionally bounded LIFO stack.
 type SafeStack[T any] struct {
-	Items   []T
+	items   []T // unexported to prevent unsynchronized access
 	mutex   sync.RWMutex
 	Maxsize int
 }
 
-// NewSafeStack - the factory function; return a *SafeStack[T]
+// NewSafeStack creates a new SafeStack from the given items (copied).
 func NewSafeStack[T any](items []T) *SafeStack[T] {
+	if items == nil {
+		items = []T{}
+	}
 	return &SafeStack[T]{
-		Items:   items,
+		items:   append([]T(nil), items...), // defensive copy
 		mutex:   sync.RWMutex{},
 		Maxsize: 0,
 	}
 }
 
-// NewMax - set a new max stack size; trim to that size if necessary; drop the deepest items first.
+// NewMax sets the max stack size; trims to that size if necessary,
+// dropping the deepest (oldest) items first.
 // NewMax(2) on stack [1, 2, 3] -> [2, 3]
 func (s *SafeStack[T]) NewMax(n int) {
+	if n < 0 {
+		panic("safestack: negative max size")
+	}
 	s.Trim(n)
 	s.mutex.Lock()
 	s.Maxsize = n
 	s.mutex.Unlock()
 }
 
-// Trim - drop the stack size down to n; drop the deepest items first.
+// Trim drops the stack down to n items, dropping the deepest items first.
 // Trim(2) on stack [1, 2, 3] -> [2, 3]
 func (s *SafeStack[T]) Trim(n int) {
+	if n < 0 {
+		panic("safestack: negative trim size")
+	}
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	if n < len(s.Items) {
-		s.Items = s.Items[len(s.Items)-n : len(s.Items)]
+	if n < len(s.items) {
+		s.items = append([]T(nil), s.items[len(s.items)-n:]...) // slice + copy to drop low-index capacity
 	}
 }
 
-// RePopulate - insert a new slice into the stack; drop down to maxsize if necessary.
-// note that here the item order is the inverse of Clear() + PushMany(): FILO vs LIFO
+// RePopulate replaces the stack contents with a new slice, trimmed to Maxsize if set.
+// Item order matches the input slice (oldest first).
 func (s *SafeStack[T]) RePopulate(items []T) {
 	s.mutex.Lock()
-	s.Items = items
-	s.mutex.Unlock()
-	s.Trim(s.Maxsize)
+	defer s.mutex.Unlock()
+
+	if items == nil {
+		s.items = []T{}
+		return
+	}
+	s.items = append([]T(nil), items...) // defensive copy
+
+	if s.Maxsize > 0 && len(s.items) > s.Maxsize {
+		s.items = s.items[len(s.items)-s.Maxsize:]
+	}
 }
 
-// Push - add an item to the top of the stack; drop an item from the bottom if necessary.
-// Push(3) onto [1, 2] -> stack [1, 2, 3]
+// Push adds an item to the top of the stack, dropping the oldest item if Maxsize is exceeded.
+// Push(3) onto [1, 2] -> [1, 2, 3]
 func (s *SafeStack[T]) Push(item T) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	s.Items = append(s.Items, item)
-	if s.Maxsize != 0 && len(s.Items) > s.Maxsize {
-		s.Items = s.Items[1:]
+
+	s.items = append(s.items, item)
+	if s.Maxsize > 0 && len(s.items) > s.Maxsize {
+		s.items = append([]T(nil), s.items[1:]...) // copy to release dropped capacity
 	}
 }
 
-// PushMany - add multiple items to the top of the stack; first in last out.
-// PushMany([1, 2, 3]) onto stack [-1, 0] -> stack [-1, 0, 1, 2, 3]
+// PushMany adds multiple items to the top of the stack, oldest first.
+// Locks once for all items instead of per-item.
+// PushMany([1, 2, 3]) onto [-1, 0] -> [-1, 0, 1, 2, 3]
 func (s *SafeStack[T]) PushMany(items []T) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
 	for _, item := range items {
-		s.Push(item)
+		s.items = append(s.items, item)
+		if s.Maxsize > 0 && len(s.items) > s.Maxsize {
+			s.items = append([]T(nil), s.items[1:]...) // copy to release dropped capacity
+		}
+	}
+
+	// If Maxsize is set and we're at the limit after bulk appends, trim in one shot.
+	if s.Maxsize > 0 && len(s.items) > s.Maxsize {
+		s.items = append([]T(nil), s.items[len(s.items)-s.Maxsize:]...)
 	}
 }
 
-// Len - return the # of items in the stack.
+// Len returns the number of items in the stack.
 func (s *SafeStack[T]) Len() int {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
-	return len(s.Items)
+	return len(s.items)
 }
 
-// Peek - look at the top item in the stack; but do not pop it.
-// peek() from stack [1, 2, 3] -> return 3; and stack is still [1, 2, 3]
+// Peek returns the top item without removing it.
+// Peek() on [1, 2, 3] -> 3, nil
 func (s *SafeStack[T]) Peek() (T, error) {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+
+	if len(s.items) == 0 {
+		var zero T
+		return zero, fmt.Errorf("empty stack")
+	}
+	return s.items[len(s.items)-1], nil
+}
+
+// Pop removes and returns the top item from the stack.
+// Pop() on [1, 2, 3] -> 3, nil; stack becomes [1, 2].
+func (s *SafeStack[T]) Pop() (T, error) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	var i T
-	if len(s.Items) == 0 {
-		return i, fmt.Errorf("empty stack")
+	if len(s.items) == 0 {
+		var zero T
+		return zero, fmt.Errorf("empty stack")
 	}
 
-	i = s.Items[len(s.Items)-1]
-	return i, nil
+	item := s.items[len(s.items)-1]
+	s.items = s.items[:len(s.items)-1]
+	return item, nil
 }
 
-// Pop - pop the top item from the stack leaving it smaller by one.
-// Pop() from stack [1, 2, 3] -> return 3; and now stack is [1, 2].
-func (s *SafeStack[T]) Pop() (T, error) {
-	i, e := s.Peek()
-	if len(s.Items) == 0 {
-		return i, e
-	} else {
-		s.Items = s.Items[:len(s.Items)-1]
-		return i, e
-	}
-}
-
-// AssumeSafePop - Pop() but brazenly assume that the stack is not empty.
-// AssumeSafePop() from stack [1, 2, 3] -> return 3; and now stack is [1, 2]
+// AssumeSafePop pops the top item, panicking is avoided by returning the
+// zero value if the stack is empty. Only use when you are certain the stack
+// has items.
 func (s *SafeStack[T]) AssumeSafePop() T {
-	i, _ := s.Pop()
-	return i
+	item, _ := s.Pop()
+	return item
 }
 
-// Clear - empty the stack.
-// Clear() on stack [1, 2, 3] -> []
+// Clear empties the stack.
 func (s *SafeStack[T]) Clear() {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	s.Items = []T{}
+	s.items = []T{}
 }
 
-// PeekAll - return all items in the stack but leave the stack unchanged; last in first out.
-// Push(1), Push(2), Push(3) -> stack [1, 2, 3] -> PeekAll() returns [3, 2, 1]
+// PeekAll returns all items in LIFO order without modifying the stack.
+// Push(1), Push(2), Push(3) -> [3, 2, 1]
 func (s *SafeStack[T]) PeekAll() []T {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 
-	li := len(s.Items)
-	all := make([]T, li)
-
-	for i := 0; i < li; i++ {
-		all[(li-1)-i] = s.Items[i]
+	n := len(s.items)
+	out := make([]T, n)
+	for i := 0; i < n; i++ {
+		out[n-1-i] = s.items[i]
 	}
-	return all
+	return out
 }
 
-// PeekAtSlice - return all items in the stack but leave the stack unchanged; first in last out.
-// Push(1), Push(2), Push(3) -> stack [1, 2, 3] -> PeekAtSlice() returns [1, 2, 3]
+// PeekAtSlice returns all items in FIFO order (oldest first) without modifying the stack.
+// Push(1), Push(2), Push(3) -> [1, 2, 3]
 func (s *SafeStack[T]) PeekAtSlice() []T {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
-	return s.Items
+
+	out := make([]T, len(s.items))
+	copy(out, s.items)
+	return out
 }
 
-// PopAll - return all items in the stack and empty the stack; last in first out.
-// Push(1), Push(2), Push(3) -> stack [1, 2, 3] -> PopAll() returns [3, 2, 1]
+// PopAll returns all items in LIFO order and empties the stack.
+// Push(1), Push(2), Push(3) -> [3, 2, 1]; stack becomes empty.
 func (s *SafeStack[T]) PopAll() []T {
-	all := s.PeekAll()
-	s.Clear()
-	return all
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	n := len(s.items)
+	out := make([]T, n)
+	for i := 0; i < n; i++ {
+		out[n-1-i] = s.items[i]
+	}
+	s.items = []T{}
+	return out
 }
 
-// PopSlice - return all items in the stack and empty the stack; first in last out.
-// Push(1), Push(2), Push(3) -> stack [1, 2, 3] -> PopSlice() returns [1, 2, 3]
+// PopSlice returns all items in FIFO order (oldest first) and empties the stack.
+// Push(1), Push(2), Push(3) -> [1, 2, 3]; stack becomes empty.
 func (s *SafeStack[T]) PopSlice() []T {
-	all := s.PeekAtSlice()
-	s.Clear()
-	return all
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	out := make([]T, len(s.items))
+	copy(out, s.items)
+	s.items = []T{}
+	return out
 }
 
-// Reverse - invert the item order in the stack.
-// Reverse() stack [1, 2, 3] -> stack [3, 2, 1]
+// Reverse inverts the item order in the stack, in-place.
+// [1, 2, 3] -> [3, 2, 1]
 func (s *SafeStack[T]) Reverse() {
-	// PeekAll() reverses... Just need to write after the read.
-	rev := s.PeekAll()
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-	s.Items = rev
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	for i, j := 0, len(s.items)-1; i < j; i, j = i+1, j-1 {
+		s.items[i], s.items[j] = s.items[j], s.items[i]
+	}
 }
