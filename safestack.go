@@ -31,10 +31,13 @@ func (s *SafeStack[T]) NewMax(n int) {
 	if n < 0 {
 		panic("safestack: negative max size")
 	}
-	s.Trim(n)
 	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	// Inline Trim logic under a single lock acquisition (avoids double-lock).
+	if n > 0 && n < len(s.items) {
+		s.items = append([]T(nil), s.items[len(s.items)-n:]...) // slice + copy to drop low-index capacity
+	}
 	s.Maxsize = n
-	s.mutex.Unlock()
 }
 
 // Trim drops the stack down to n items, dropping the deepest items first.
@@ -86,16 +89,10 @@ func (s *SafeStack[T]) PushMany(items []T) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	for _, item := range items {
-		s.items = append(s.items, item)
-		if s.Maxsize > 0 && len(s.items) > s.Maxsize {
-			s.items = append([]T(nil), s.items[1:]...) // copy to release dropped capacity
-		}
-	}
-
-	// If Maxsize is set and we're at the limit after bulk appends, trim in one shot.
+	// Append all items first; trim once at the end.
+	s.items = append(s.items, items...)
 	if s.Maxsize > 0 && len(s.items) > s.Maxsize {
-		s.items = append([]T(nil), s.items[len(s.items)-s.Maxsize:]...)
+		s.items = append([]T(nil), s.items[len(s.items)-s.Maxsize:]...) // slice + copy to drop low-index capacity
 	}
 }
 
